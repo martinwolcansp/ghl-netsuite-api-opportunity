@@ -80,3 +80,29 @@ try:
     ADOPCION_DIAS_MAX = int(os.getenv("ADOPCION_DIAS_MAX", "30"))
 except ValueError:
     ADOPCION_DIAS_MAX = 30
+
+# Etapas de Visitas desde las que se puede adoptar: las previas al
+# presupuesto (donde deja la oportunidad el workflow de la visita). No se
+# adopta desde "Presupuesto enviado" ni posteriores, porque ahí hay
+# oportunidades que ya creó la integración. Lista separada por comas.
+ADOPCION_ETAPAS = {
+    e.strip() for e in os.getenv(
+        "ADOPCION_ETAPAS",
+        "71989c58-aeee-4c5a-bfc6-02997375065b,"   # Visita coordinada
+        "5dc95c7f-0b33-4a04-aa45-d078cc571920,"   # Reagendar
+        "3bcc1dd2-70de-47af-b123-2aaa6e6bc818"    # Efectuada
+    ).split(",") if e.strip()
+}
+
+# =========================
+# ALTAS RECIENTES (evita duplicados, 30/11/2026)
+# =========================
+# Si NetSuite manda dos veces seguidas la misma oportunidad, la búsqueda de
+# GHL puede no encontrar todavía la recién creada (tarda unos segundos en
+# indexarla) y se creaba otra. Durante esta ventana el servicio recuerda
+# las altas y adopciones que hizo y no vuelve a crear: actualiza esa misma
+# oportunidad. 0 desactiva el control.
+try:
+    VENTANA_ALTAS_SEGUNDOS = int(os.getenv("VENTANA_ALTAS_SEGUNDOS", "120"))
+except ValueError:
+    VENTANA_ALTAS_SEGUNDOS = 120

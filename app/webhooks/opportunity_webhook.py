@@ -43,6 +43,8 @@ def _resultado_de(result):
         return "error", f"GHL rechazó el alta (HTTP {result.get('status')})"
     if result.get("action") == "updated":
         if result.get("status") in (200, 201):
+            if result.get("alta_reciente"):
+                return "updated", "Reenvío inmediato: se actualizó la oportunidad recién creada (no se duplicó)"
             return "updated", None
         return "error", f"GHL rechazó la actualización (HTTP {result.get('status')})"
     if result.get("action") == "adopted":

@@ -1,4 +1,6 @@
 import logging
+import threading
+import time
 import requests
 from datetime import datetime, timezone
 
@@ -10,7 +12,9 @@ from app.core.config import (
     MODO_SIMULACION,
     PIPELINE_ID,
     ADOPCION_ACTIVA,
-    ADOPCION_DIAS_MAX
+    ADOPCION_DIAS_MAX,
+    ADOPCION_ETAPAS,
+    VENTANA_ALTAS_SEGUNDOS
 )
 
 logger = logging.getLogger("ghl_service")
@@ -111,7 +115,8 @@ def _ultimo_movimiento(opp):
 
 def elegir_para_adoptar(opportunities):
     """Oportunidad del contacto que se puede adoptar: abierta, en el
-    pipeline Visitas (PIPELINE_ID), sin ID de NetSuite y con un movimiento
+    pipeline Visitas (PIPELINE_ID), en una etapa previa al presupuesto
+    (ADOPCION_ETAPAS), sin ID de NetSuite y con un movimiento
     en los últimos ADOPCION_DIAS_MAX días. Si hay varias, la más reciente.
     Devuelve (oportunidad o None, cantidad de candidatas)."""
     ahora = datetime.now(timezone.utc)
@@ -121,6 +126,8 @@ def elegir_para_adoptar(opportunities):
         if opp.get("pipelineId") != PIPELINE_ID:
             continue
         if opp.get("status") != "open":
+            continue
+        if opp.get("pipelineStageId") not in ADOPCION_ETAPAS:
             continue
         if id_netsuite_de(opp):
             continue
@@ -183,6 +190,43 @@ def _enviar_con_propietario(enviar, payload, representante):
 
 
 # ===============================
+# ALTAS RECIENTES (anti-duplicado)
+# ===============================
+# ID de oportunidad de NetSuite -> (momento, ID de la oportunidad de GHL).
+# En memoria: alcanza porque el servicio corre en un solo proceso y la
+# ventana es corta. Un reinicio sólo la vacía.
+_altas_recientes = {}
+_altas_lock = threading.Lock()
+
+
+def _alta_reciente(ns_id):
+    if VENTANA_ALTAS_SEGUNDOS <= 0 or not ns_id:
+        return None
+    ahora = time.monotonic()
+    with _altas_lock:
+        for clave, (momento, _) in list(_altas_recientes.items()):
+            if ahora - momento > VENTANA_ALTAS_SEGUNDOS:
+                del _altas_recientes[clave]
+        dato = _altas_recientes.get(str(ns_id))
+    return dato[1] if dato else None
+
+
+def _registrar_alta(ns_id, ghl_id):
+    if VENTANA_ALTAS_SEGUNDOS <= 0 or not ns_id or not ghl_id:
+        return
+    with _altas_lock:
+        _altas_recientes[str(ns_id)] = (time.monotonic(), ghl_id)
+
+
+def _id_creado(resp):
+    try:
+        cuerpo = resp.json()
+        return (cuerpo.get("opportunity") or cuerpo).get("id")
+    except Exception:
+        return None
+
+
+# ===============================
 # SYNC OPPORTUNITY (CREATE + UPDATE)
 # ===============================
 def sync_opportunity(
@@ -213,12 +257,24 @@ def sync_opportunity(
     # ===============================
     # SEARCH
     # ===============================
-    opportunities = buscar_oportunidades_contacto(contact_id)
-    if opportunities is None:
-        # Sin respuesta de GHL no se crea: podría duplicar.
-        return {"error": "ghl_search_error"}
+    reciente = _alta_reciente(opportunity_id)
 
-    matching = find_opportunity(contact_id, opportunity_id, opportunities)
+    if reciente:
+        # Ya se creó (o adoptó) hace instantes: GHL puede no devolverla
+        # todavía en la búsqueda. Se trata como existente, sin buscar.
+        logger.info(
+            f"Oportunidad NS {opportunity_id} creada hace menos de "
+            f"{VENTANA_ALTAS_SEGUNDOS} s ({reciente}) → no se vuelve a crear"
+        )
+        opportunities = []
+        matching = {"id": reciente, "reciente": True}
+    else:
+        opportunities = buscar_oportunidades_contacto(contact_id)
+        if opportunities is None:
+            # Sin respuesta de GHL no se crea: podría duplicar.
+            return {"error": "ghl_search_error"}
+
+        matching = find_opportunity(contact_id, opportunity_id, opportunities)
 
     # ===============================
     # ADOPT (opción D)
@@ -266,6 +322,8 @@ def sync_opportunity(
             }
             if resp.status_code not in (200, 201):
                 resultado["ghl_error"] = resp.text[:1000]
+            else:
+                _registrar_alta(opportunity_id, ghl_id)
             return resultado
 
         logger.info("Sin oportunidad para adoptar → se crea una nueva")
@@ -303,6 +361,13 @@ def sync_opportunity(
         }
         if resp.status_code not in (200, 201):
             resultado["ghl_error"] = resp.text[:1000]
+        else:
+            ghl_id_nuevo = _id_creado(resp)
+            if ghl_id_nuevo:
+                resultado["id"] = ghl_id_nuevo
+                _registrar_alta(opportunity_id, ghl_id_nuevo)
+            else:
+                logger.warning("No se pudo leer el ID de la oportunidad creada: sin control de duplicado")
         return resultado
 
     # ===============================
@@ -348,6 +413,8 @@ def sync_opportunity(
         "custom_fields_enviados": payload.get("customFields"),
         "propietario": propietario
     }
+    if matching.get("reciente"):
+        resultado["alta_reciente"] = True
     if resp.status_code not in (200, 201):
         resultado["ghl_error"] = resp.text[:1000]
     return resultado
