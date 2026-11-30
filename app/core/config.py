@@ -58,3 +58,25 @@ MODO_SIMULACION = os.getenv("MODO_SIMULACION", "false").strip().lower() in (
 # X-Integration-Secret (o el parámetro ?token=) y rechaza con 401 lo que no
 # lo traiga. Vacío -> no exige nada.
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+
+# =========================
+# ADOPCIÓN DE LA OPORTUNIDAD DE LA VISITA (opción D, 30/11/2026)
+# =========================
+# Al agendar la visita, el workflow "Visita Agendada (Comercial)" mueve la
+# oportunidad del contacto de Comercial a Visitas, sin ID de NetSuite. Cuando
+# llega la oportunidad de NetSuite y no hay ninguna con ese ID, la Etapa 2
+# "adopta" esa oportunidad (le carga el ID y los datos de NetSuite) en lugar
+# de crear otra. Sólo crea una nueva si no hay ninguna para adoptar.
+#
+# ADOPCION_ACTIVA=true -> adopta. Apagado por defecto: sin la variable el
+# servicio se comporta como antes (busca por ID de NetSuite o crea).
+ADOPCION_ACTIVA = os.getenv("ADOPCION_ACTIVA", "false").strip().lower() in (
+    "true", "1", "si", "sí", "yes"
+)
+
+# Antigüedad máxima (días desde el último movimiento) de la oportunidad a
+# adoptar. Evita tomar una visita vieja para una venta nueva.
+try:
+    ADOPCION_DIAS_MAX = int(os.getenv("ADOPCION_DIAS_MAX", "30"))
+except ValueError:
+    ADOPCION_DIAS_MAX = 30

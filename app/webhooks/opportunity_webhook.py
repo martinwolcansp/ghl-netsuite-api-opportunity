@@ -45,6 +45,15 @@ def _resultado_de(result):
         if result.get("status") in (200, 201):
             return "updated", None
         return "error", f"GHL rechazó la actualización (HTTP {result.get('status')})"
+    if result.get("action") == "adopted":
+        if result.get("status") in (200, 201):
+            candidatas = result.get("candidatas") or 1
+            detalle = (
+                f"Adoptó la oportunidad de la visita {result.get('id')}"
+                + (f" (había {candidatas} candidatas: se tomó la más reciente)" if candidatas > 1 else "")
+            )
+            return "adopted", detalle
+        return "error", f"GHL rechazó la adopción (HTTP {result.get('status')})"
     return "error", "Respuesta no reconocida"
 
 

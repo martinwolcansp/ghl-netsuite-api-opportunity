@@ -1,12 +1,16 @@
 import logging
 import requests
+from datetime import datetime, timezone
 
 from app.clients.ghl_client import update_opportunity, create_opportunity
 from app.core.config import (
     GHL_API_KEY,
     GHL_LOCATION_ID,
     CUSTOM_FIELD_NETSUITE_OPPORTUNITY_ID,
-    MODO_SIMULACION
+    MODO_SIMULACION,
+    PIPELINE_ID,
+    ADOPCION_ACTIVA,
+    ADOPCION_DIAS_MAX
 )
 
 logger = logging.getLogger("ghl_service")
@@ -17,11 +21,9 @@ GHL_BASE_URL = "https://services.leadconnectorhq.com"
 # ===============================
 # SEARCH OPPORTUNITY (ESTILO PRESUPUESTO)
 # ===============================
-def find_opportunity(contact_id, opportunity_id):
-
-    logger.info("========== GHL OPPORTUNITY SEARCH ==========")
-    logger.info(f"Contact ID: {contact_id}")
-    logger.info(f"NS Opportunity ID: {opportunity_id}")
+def buscar_oportunidades_contacto(contact_id):
+    """Todas las oportunidades del contacto (cualquier pipeline y estado).
+    Devuelve None si GHL responde con error."""
 
     resp = requests.get(
         f"{GHL_BASE_URL}/opportunities/search",
@@ -32,43 +34,120 @@ def find_opportunity(contact_id, opportunity_id):
         },
         params={
             "location_id": GHL_LOCATION_ID,
-            "contact_id": contact_id
-        }
+            "contact_id": contact_id,
+            "limit": 100
+        },
+        timeout=15
     )
 
     if resp.status_code not in (200, 201):
         logger.error(f"GHL search error: {resp.text}")
         return None
 
-    opportunities = resp.json().get("opportunities", [])
+    return resp.json().get("opportunities", [])
+
+
+def _valor_cf(cf):
+    return (
+        cf.get("fieldValue")
+        or cf.get("fieldValueString")
+        or cf.get("value")
+    )
+
+
+def id_netsuite_de(opp):
+    """Valor del campo ID NetSuite de la oportunidad de GHL ("" si no tiene)."""
+    for cf in opp.get("customFields", []) or []:
+        if cf.get("id") == CUSTOM_FIELD_NETSUITE_OPPORTUNITY_ID:
+            valor = _valor_cf(cf)
+            return str(valor).strip() if valor not in (None, "") else ""
+    return ""
+
+
+def find_opportunity(contact_id, opportunity_id, opportunities=None):
+
+    logger.info("========== GHL OPPORTUNITY SEARCH ==========")
+    logger.info(f"Contact ID: {contact_id}")
+    logger.info(f"NS Opportunity ID: {opportunity_id}")
+
+    if opportunities is None:
+        opportunities = buscar_oportunidades_contacto(contact_id)
+        if opportunities is None:
+            return None
 
     logger.info(f"📦 Opportunities found: {len(opportunities)}")
 
     for opp in opportunities:
-
-        logger.info("--------------------------------------")
-        logger.info(f"Checking Opportunity ID: {opp.get('id')}")
-        logger.info(f"Name: {opp.get('name')}")
-
-        for cf in opp.get("customFields", []):
-
-            value = (
-                cf.get("fieldValue")
-                or cf.get("fieldValueString")
-                or cf.get("value")
-            )
-
-            logger.info(f"CF {cf.get('id')} = {value}")
-
-            if (
-                cf.get("id") == CUSTOM_FIELD_NETSUITE_OPPORTUNITY_ID
-                and str(value) == str(opportunity_id)
-            ):
-                logger.info("🎯 MATCH FOUND BY NS ID")
-                return opp
+        logger.info(f"Checking Opportunity ID: {opp.get('id')} - {opp.get('name')}")
+        if id_netsuite_de(opp) == str(opportunity_id):
+            logger.info("🎯 MATCH FOUND BY NS ID")
+            return opp
 
     logger.warning("❌ No matching opportunity found")
     return None
+
+
+# ===============================
+# ADOPCIÓN (opción D)
+# ===============================
+def _fecha(valor):
+    if not valor:
+        return None
+    try:
+        fecha = datetime.fromisoformat(str(valor).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return fecha if fecha.tzinfo else fecha.replace(tzinfo=timezone.utc)
+
+
+def _ultimo_movimiento(opp):
+    fechas = [
+        _fecha(opp.get(k))
+        for k in ("lastStageChangeAt", "lastStatusChangeAt", "updatedAt", "createdAt")
+    ]
+    fechas = [f for f in fechas if f]
+    return max(fechas) if fechas else None
+
+
+def elegir_para_adoptar(opportunities):
+    """Oportunidad del contacto que se puede adoptar: abierta, en el
+    pipeline Visitas (PIPELINE_ID), sin ID de NetSuite y con un movimiento
+    en los últimos ADOPCION_DIAS_MAX días. Si hay varias, la más reciente.
+    Devuelve (oportunidad o None, cantidad de candidatas)."""
+    ahora = datetime.now(timezone.utc)
+    candidatas = []
+
+    for opp in opportunities or []:
+        if opp.get("pipelineId") != PIPELINE_ID:
+            continue
+        if opp.get("status") != "open":
+            continue
+        if id_netsuite_de(opp):
+            continue
+        movimiento = _ultimo_movimiento(opp)
+        if not movimiento or (ahora - movimiento).days > ADOPCION_DIAS_MAX:
+            logger.info(
+                f"Oportunidad {opp.get('id')} sin ID NS descartada para adoptar: "
+                f"último movimiento {movimiento} (máximo {ADOPCION_DIAS_MAX} días)"
+            )
+            continue
+        candidatas.append((movimiento, opp))
+
+    if not candidatas:
+        return None, 0
+
+    candidatas.sort(key=lambda t: t[0], reverse=True)
+    return candidatas[0][1], len(candidatas)
+
+
+def build_adopt_payload(create_payload):
+    """Mismo contenido que el alta, sin los campos que el PUT no acepta
+    (locationId y contactId): pipeline, etapa, nombre, estado, campos
+    personalizados (con el ID de NetSuite) y propietario."""
+    return {
+        k: v for k, v in (create_payload or {}).items()
+        if k not in ("locationId", "contactId")
+    }
 
 
 # ===============================
@@ -134,7 +213,62 @@ def sync_opportunity(
     # ===============================
     # SEARCH
     # ===============================
-    matching = find_opportunity(contact_id, opportunity_id)
+    opportunities = buscar_oportunidades_contacto(contact_id)
+    if opportunities is None:
+        # Sin respuesta de GHL no se crea: podría duplicar.
+        return {"error": "ghl_search_error"}
+
+    matching = find_opportunity(contact_id, opportunity_id, opportunities)
+
+    # ===============================
+    # ADOPT (opción D)
+    # ===============================
+    # No hay ninguna con el ID de NetSuite: se adopta la oportunidad que el
+    # workflow movió a Visitas al agendar la visita, si existe.
+    if not matching and ADOPCION_ACTIVA:
+
+        candidata, cantidad = elegir_para_adoptar(opportunities)
+
+        if candidata:
+            ghl_id = candidata["id"]
+            payload = build_adopt_payload(create_payload)
+
+            logger.info("========== ADOPTING OPPORTUNITY ==========")
+            logger.info(
+                f"GHL ID: {ghl_id} ({candidata.get('name')}) - "
+                f"candidatas: {cantidad}"
+            )
+
+            if MODO_SIMULACION:
+                logger.info(f"[SIMULACION] PUT {GHL_BASE_URL}/opportunities/{ghl_id}")
+                logger.info(f"[SIMULACION] Payload: {payload}")
+                return {
+                    "action": "adopted",
+                    "status": 200,
+                    "simulado": True,
+                    "id": ghl_id,
+                    "candidatas": cantidad,
+                    "payload": payload
+                }
+
+            resp, propietario = _enviar_con_propietario(
+                lambda p: update_opportunity(opportunity_id=ghl_id, payload=p),
+                payload,
+                representante
+            )
+
+            resultado = {
+                "action": "adopted",
+                "status": resp.status_code,
+                "id": ghl_id,
+                "candidatas": cantidad,
+                "propietario": propietario
+            }
+            if resp.status_code not in (200, 201):
+                resultado["ghl_error"] = resp.text[:1000]
+            return resultado
+
+        logger.info("Sin oportunidad para adoptar → se crea una nueva")
 
     # ===============================
     # CREATE
